@@ -1,0 +1,508 @@
+{
+  "name": "Sports Stats Scraper → Supabase",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": { "interval": [ { "field": "cronExpression", "expression": "0 9 * * *" } ] }
+      },
+      "id": "trigger-schedule",
+      "name": "Nightly @ 04:00 ET",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-600, 0]
+    },
+
+    {
+      "parameters": {
+        "jsCode": "const tz = 'America/New_York';\nconst d = new Date(new Date().toLocaleString('en-US', { timeZone: tz }));\nd.setDate(d.getDate() - 1);\nconst y = d.getFullYear();\nconst m = d.getMonth() + 1;\nconst day = d.getDate();\nconst targetUrl = `https://www.basketball-reference.com/boxscores/?month=${m}&day=${day}&year=${y}`;\nreturn [{ json: { year: y, month: m, day, iso: `${y}-${String(m).padStart(2,'0')}-${String(day).padStart(2,'0')}`, url: targetUrl } }];"
+      },
+      "id": "nba-date",
+      "name": "NBA · compute index URL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-360, -320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.firecrawl.dev/v2/scrape",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"url\": \"{{$json.url}}\", \"formats\": [\"html\"] }",
+        "options": { "timeout": 60000 }
+      },
+      "id": "nba-fetch-index",
+      "name": "NBA · firecrawl index",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-120, -320],
+      "credentials": { "httpHeaderAuth": { "id": "REPLACE_ME", "name": "Firecrawl" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize Firecrawl v2 response shapes to a top-level `html` field.\nconst d = $json?.data || $json;\nconst html = d?.html || d?.rawHtml || d?.content || '';\nreturn [{ json: { html } }];"
+      },
+      "id": "nba-unwrap-index",
+      "name": "NBA · unwrap html",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [0, -320]
+    },
+    {
+      "parameters": {
+        "operation": "extractHtmlContent",
+        "sourceData": "json",
+        "dataPropertyName": "html",
+        "extractionValues": {
+          "values": [
+            {
+              "key": "boxscoreHrefs",
+              "cssSelector": "div.game_summary p.links a:nth-child(1)",
+              "returnArray": true,
+              "returnValue": "attribute",
+              "attribute": "href"
+            }
+          ]
+        }
+      },
+      "id": "nba-extract-links",
+      "name": "NBA · extract box links",
+      "type": "n8n-nodes-base.html",
+      "typeVersion": 1.2,
+      "position": [120, -320]
+    },
+    {
+      "parameters": {
+        "jsCode": "const hrefs = $json.boxscoreHrefs || [];\nreturn hrefs.map(h => ({ json: {\n  url: h.startsWith('http') ? h : `https://www.basketball-reference.com${h}`,\n  sport: 'nba'\n} }));"
+      },
+      "id": "nba-fanout",
+      "name": "NBA · fan-out games",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [360, -320]
+    },
+    {
+      "parameters": { "batchSize": 1, "options": { "reset": false } },
+      "id": "nba-batch",
+      "name": "NBA · loop games",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [600, -320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.firecrawl.dev/v2/scrape",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"url\": \"{{$json.url}}\", \"formats\": [\"html\"] }",
+        "options": { "timeout": 60000 }
+      },
+      "id": "nba-fetch-box",
+      "name": "NBA · firecrawl box",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [840, -320],
+      "credentials": { "httpHeaderAuth": { "id": "REPLACE_ME", "name": "Firecrawl" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "const cheerio = require('cheerio');\nconst url = $('NBA · loop games').item.json.url;\nlet html = ($json?.data?.html) || '';\nhtml = html.replaceAll('<!--', '').replaceAll('-->', '');\nconst $$ = cheerio.load(html);\n\nconst m = url.match(/boxscores\\/(\\d{4})(\\d{2})(\\d{2})0([A-Z]{3})\\.html?/i);\nif (!m) return [{ json: { teams: [], players: [], game: null, stats: [] } }];\nconst [, y, mo, da, homeAbbr] = m;\nconst gameExternal = `${y}${mo}${da}0${homeAbbr}`;\nconst gameDate = `${y}-${mo}-${da}`;\nconst season = (Number(mo) >= 7)\n  ? `${y}-${String((Number(y)+1)%100).padStart(2,'0')}`\n  : `${Number(y)-1}-${String(Number(y)%100).padStart(2,'0')}`;\n\nconst num = (t) => { if (t == null || t === '') return null; const n = Number(String(t).replace('%','')); return Number.isFinite(n) ? n : null; };\nconst parseMin = (t) => { if (!t) return null; const mm = t.match(/^(\\d+):(\\d+)$/); return mm ? Number(mm[1]) + Number(mm[2])/60 : (Number(t) || null); };\n\n// scorebox: two team boxes (away first, home second)\nconst teamMeta = [];\n$$('div.scorebox > div').each((_, el) => {\n  const $el = $$(el);\n  const link = $el.find('strong a[href^=\"/teams/\"]').first();\n  if (!link.length) return;\n  const abbr = (link.attr('href').match(/\\/teams\\/([A-Z]{3})\\//) || [])[1];\n  if (!abbr) return;\n  teamMeta.push({\n    abbr,\n    name: link.text().trim(),\n    score: parseInt($el.find('div.score').first().text().trim(), 10) || null\n  });\n});\nconst [away, home] = teamMeta;\n\nconst teams = teamMeta.map(t => ({ sport:'nba', external_id:t.abbr, name:t.name, abbreviation:t.abbr, league:'NBA' }));\nconst players = [];\nconst stats = [];\n\nfor (const t of teamMeta) {\n  const abbr = t.abbr;\n  // Advanced first → look up per player\n  const advMap = new Map();\n  $$(`table#box-${abbr}-game-advanced tbody tr`).not('.thead').each((_, row) => {\n    const $row = $$(row);\n    const pid = $row.find('th[data-stat=\"player\"]').attr('data-append-csv');\n    if (!pid) return;\n    advMap.set(pid, {\n      ts_pct:  num($row.find('td[data-stat=\"ts_pct\"]').text()),\n      efg_pct: num($row.find('td[data-stat=\"efg_pct\"]').text()),\n      orb_pct: num($row.find('td[data-stat=\"orb_pct\"]').text()),\n      drb_pct: num($row.find('td[data-stat=\"drb_pct\"]').text()),\n      trb_pct: num($row.find('td[data-stat=\"trb_pct\"]').text()),\n      ast_pct: num($row.find('td[data-stat=\"ast_pct\"]').text()),\n      stl_pct: num($row.find('td[data-stat=\"stl_pct\"]').text()),\n      blk_pct: num($row.find('td[data-stat=\"blk_pct\"]').text()),\n      tov_pct: num($row.find('td[data-stat=\"tov_pct\"]').text()),\n      usg_pct: num($row.find('td[data-stat=\"usg_pct\"]').text()),\n      off_rtg: num($row.find('td[data-stat=\"off_rtg\"]').text()),\n      def_rtg: num($row.find('td[data-stat=\"def_rtg\"]').text()),\n      bpm:     num($row.find('td[data-stat=\"bpm\"]').text())\n    });\n  });\n\n  $$(`table#box-${abbr}-game-basic tbody tr`).not('.thead').each((_, row) => {\n    const $row = $$(row);\n    const $pc = $row.find('th[data-stat=\"player\"]');\n    const pid = $pc.attr('data-append-csv');\n    const name = $pc.text().trim();\n    if (!pid || !name) return;\n    players.push({ sport:'nba', external_id: pid, full_name: name, primary_team_external: abbr });\n    // DNP rows have a 'reason' td and no per-stat cells\n    if ($row.find('td[data-stat=\"reason\"]').length > 0) return;\n    const minutes = parseMin($row.find('td[data-stat=\"mp\"]').text());\n    const basic = {\n      pts: num($row.find('td[data-stat=\"pts\"]').text()),\n      reb: num($row.find('td[data-stat=\"trb\"]').text()),\n      ast: num($row.find('td[data-stat=\"ast\"]').text()),\n      stl: num($row.find('td[data-stat=\"stl\"]').text()),\n      blk: num($row.find('td[data-stat=\"blk\"]').text()),\n      tov: num($row.find('td[data-stat=\"tov\"]').text()),\n      pf:  num($row.find('td[data-stat=\"pf\"]').text()),\n      fg:  num($row.find('td[data-stat=\"fg\"]').text()),\n      fga: num($row.find('td[data-stat=\"fga\"]').text()),\n      fg_pct:  num($row.find('td[data-stat=\"fg_pct\"]').text()),\n      fg3: num($row.find('td[data-stat=\"fg3\"]').text()),\n      fg3a:num($row.find('td[data-stat=\"fg3a\"]').text()),\n      fg3_pct: num($row.find('td[data-stat=\"fg3_pct\"]').text()),\n      ft:  num($row.find('td[data-stat=\"ft\"]').text()),\n      fta: num($row.find('td[data-stat=\"fta\"]').text()),\n      ft_pct:  num($row.find('td[data-stat=\"ft_pct\"]').text()),\n      orb: num($row.find('td[data-stat=\"orb\"]').text()),\n      drb: num($row.find('td[data-stat=\"drb\"]').text()),\n      plus_minus: num($row.find('td[data-stat=\"plus_minus\"]').text())\n    };\n    stats.push({\n      sport: 'nba',\n      game_external_id: gameExternal,\n      player_external_id: pid,\n      team_external_id: abbr,\n      minutes,\n      stats: { ...basic, ...(advMap.get(pid) || {}) }\n    });\n  });\n}\n\nconst game = {\n  sport: 'nba',\n  external_id: gameExternal,\n  game_date: gameDate,\n  season,\n  home_team_external: home?.abbr || null,\n  away_team_external: away?.abbr || null,\n  home_score: home?.score ?? null,\n  away_score: away?.score ?? null,\n  status: 'final'\n};\n\nreturn [{ json: { teams, players, game, stats } }];"
+      },
+      "id": "nba-parse",
+      "name": "NBA · parse box score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, -320]
+    },
+    {
+      "parameters": { "amount": 3, "unit": "seconds" },
+      "id": "nba-wait",
+      "name": "NBA · wait 3s",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [1320, -320]
+    },
+
+    {
+      "parameters": {
+        "jsCode": "// NFL via ESPN public scoreboard. No auth, no Cloudflare.\nconst tz = 'America/New_York';\nconst d = new Date(new Date().toLocaleString('en-US', { timeZone: tz }));\nd.setDate(d.getDate() - 1);\nconst y = d.getFullYear();\nconst m = String(d.getMonth() + 1).padStart(2, '0');\nconst day = String(d.getDate()).padStart(2, '0');\nconst iso = `${y}-${m}-${day}`;\nreturn [{ json: {\n  iso,\n  url: `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates=${y}${m}${day}`\n} }];"
+      },
+      "id": "nfl-date",
+      "name": "NFL · compute scoreboard URL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-360, 0]
+    },
+    {
+      "parameters": {
+        "url": "={{$json.url}}",
+        "options": { "timeout": 30000 }
+      },
+      "id": "nfl-fetch",
+      "name": "NFL · ESPN scoreboard",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-120, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ESPN scoreboard → one item per event with id + names + scores.\nconst events = ($json.events || []);\nreturn events.map(e => {\n  const comp = e.competitions?.[0];\n  const home = comp?.competitors?.find(c => c.homeAway === 'home');\n  const away = comp?.competitors?.find(c => c.homeAway === 'away');\n  return { json: {\n    sport: 'nfl',\n    eventId: e.id,\n    iso: e.date?.slice(0,10),\n    season: String(e.season?.year),\n    home: { abbr: home?.team?.abbreviation, name: home?.team?.displayName, score: Number(home?.score) || null, id: home?.team?.id },\n    away: { abbr: away?.team?.abbreviation, name: away?.team?.displayName, score: Number(away?.score) || null, id: away?.team?.id },\n    status: comp?.status?.type?.completed ? 'final' : (comp?.status?.type?.name || 'scheduled'),\n    summaryUrl: `https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary?event=${e.id}`\n  } };\n});"
+      },
+      "id": "nfl-fanout",
+      "name": "NFL · fan-out games",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [120, 0]
+    },
+    {
+      "parameters": { "batchSize": 1, "options": { "reset": false } },
+      "id": "nfl-batch",
+      "name": "NFL · loop games",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [360, 0]
+    },
+    {
+      "parameters": {
+        "url": "={{$json.summaryUrl}}",
+        "options": { "timeout": 30000 }
+      },
+      "id": "nfl-fetch-sum",
+      "name": "NFL · ESPN summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [600, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Combine the loop-item meta (from NFL · loop games) with the summary payload.\nconst meta = $('NFL · loop games').item.json;\nconst summary = $json;\n\nconst teams = ['home','away'].map(side => ({\n  sport: 'nfl', external_id: meta[side].abbr, name: meta[side].name,\n  abbreviation: meta[side].abbr, league: 'NFL'\n})).filter(t => t.external_id);\n\nconst players = [];\nconst stats = [];\nconst boxscore = summary.boxscore || {};\nconst teamPlayers = boxscore.players || [];\n\nfor (const tp of teamPlayers) {\n  const teamAbbr = tp.team?.abbreviation;\n  for (const cat of (tp.statistics || [])) {\n    const catName = cat.name; // 'passing' | 'rushing' | 'receiving' | 'defensive' | ...\n    const labels  = cat.labels || [];\n    for (const ath of (cat.athletes || [])) {\n      const a = ath.athlete || {};\n      const pid = a.id;\n      const name = a.displayName;\n      if (!pid || !name) continue;\n      players.push({ sport:'nfl', external_id: String(pid), full_name: name, position: a.position?.abbreviation, primary_team_external: teamAbbr });\n      const obj = {};\n      (ath.stats || []).forEach((v, i) => { if (labels[i]) obj[`${catName}_${labels[i].toLowerCase()}`] = isNaN(Number(v)) ? v : Number(v); });\n      stats.push({\n        sport: 'nfl',\n        game_external_id: String(meta.eventId),\n        player_external_id: String(pid),\n        team_external_id: teamAbbr,\n        minutes: null,\n        stats: obj\n      });\n    }\n  }\n}\n\n// Merge per-player stat objects across categories\nconst byKey = new Map();\nfor (const s of stats) {\n  const k = `${s.game_external_id}|${s.player_external_id}`;\n  if (!byKey.has(k)) byKey.set(k, s);\n  else Object.assign(byKey.get(k).stats, s.stats);\n}\n\nconst game = {\n  sport: 'nfl', external_id: String(meta.eventId), game_date: meta.iso, season: meta.season,\n  home_team_external: meta.home.abbr, away_team_external: meta.away.abbr,\n  home_score: meta.home.score, away_score: meta.away.score, status: meta.status\n};\n\nreturn [{ json: { teams, players: Array.from(new Map(players.map(p => [p.external_id, p])).values()), game, stats: Array.from(byKey.values()) } }];"
+      },
+      "id": "nfl-parse",
+      "name": "NFL · parse summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [840, 0]
+    },
+    {
+      "parameters": { "amount": 1, "unit": "seconds" },
+      "id": "nfl-wait",
+      "name": "NFL · wait 1s",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [1080, 0]
+    },
+
+    {
+      "parameters": {
+        "jsCode": "const tz = 'Europe/London';\nconst d = new Date(new Date().toLocaleString('en-US', { timeZone: tz }));\nd.setDate(d.getDate() - 1);\nconst iso = d.toISOString().slice(0, 10);\nreturn [{ json: { iso, url: `https://fbref.com/en/matches/${iso}` } }];"
+      },
+      "id": "soc-date",
+      "name": "Soccer · compute index URL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-360, 320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.firecrawl.dev/v2/scrape",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"url\": \"{{$json.url}}\", \"formats\": [\"html\"] }",
+        "options": { "timeout": 60000 }
+      },
+      "id": "soc-fetch-index",
+      "name": "Soccer · firecrawl index",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-120, 320],
+      "credentials": { "httpHeaderAuth": { "id": "REPLACE_ME", "name": "Firecrawl" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "const d = $json?.data || $json;\nconst html = d?.html || d?.rawHtml || d?.content || '';\nreturn [{ json: { html } }];"
+      },
+      "id": "soc-unwrap-index",
+      "name": "Soccer · unwrap html",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [0, 320]
+    },
+    {
+      "parameters": {
+        "operation": "extractHtmlContent",
+        "sourceData": "json",
+        "dataPropertyName": "html",
+        "extractionValues": {
+          "values": [
+            {
+              "key": "matchHrefs",
+              "cssSelector": "table.stats_table td[data-stat='score'] a, table.stats_table td[data-stat='match_report'] a",
+              "returnArray": true,
+              "returnValue": "attribute",
+              "attribute": "href"
+            }
+          ]
+        }
+      },
+      "id": "soc-extract-links",
+      "name": "Soccer · extract match links",
+      "type": "n8n-nodes-base.html",
+      "typeVersion": 1.2,
+      "position": [120, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "const topLeagues = ['Premier-League','La-Liga','Serie-A','Bundesliga','Ligue-1'];\nconst seen = new Set();\nconst out = [];\nfor (const h of ($json.matchHrefs || [])) {\n  if (seen.has(h)) continue; seen.add(h);\n  if (!topLeagues.some(l => h.includes(l))) continue;\n  out.push({ json: { url: `https://fbref.com${h}`, sport: 'soccer' } });\n}\nreturn out;"
+      },
+      "id": "soc-fanout",
+      "name": "Soccer · fan-out matches",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [360, 320]
+    },
+    {
+      "parameters": { "batchSize": 1, "options": { "reset": false } },
+      "id": "soc-batch",
+      "name": "Soccer · loop matches",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [600, 320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.firecrawl.dev/v2/scrape",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"url\": \"{{$json.url}}\", \"formats\": [\"html\"] }",
+        "options": { "timeout": 60000 }
+      },
+      "id": "soc-fetch-box",
+      "name": "Soccer · firecrawl match",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [840, 320],
+      "credentials": { "httpHeaderAuth": { "id": "REPLACE_ME", "name": "Firecrawl" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Minimal soccer parser (game meta + per-team summary stats).\n// TODO: iterate selectors live against a real match page; emit per-player rows.\nconst cheerio = require('cheerio');\nconst url = $('Soccer · loop matches').item.json.url;\nlet html = ($json?.data?.html) || '';\nhtml = html.replaceAll('<!--', '').replaceAll('-->', '');\nconst $$ = cheerio.load(html);\n\nconst extMatch = (url.match(/matches\\/([a-f0-9]+)/) || [])[1];\nreturn [{ json: { teams: [], players: [], game: { sport:'soccer', external_id: extMatch, status:'final' }, stats: [] } }];"
+      },
+      "id": "soc-parse",
+      "name": "Soccer · parse match (TODO)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, 320]
+    },
+    {
+      "parameters": { "amount": 3, "unit": "seconds" },
+      "id": "soc-wait",
+      "name": "Soccer · wait 3s",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [1320, 320]
+    },
+
+    {
+      "parameters": {
+        "jsCode": "const { teams = [], players = [], game = null, stats = [] } = $json;\nconst items = [];\nfor (const t of teams)   items.push({ json: { __kind: 'team',   ...t } });\nfor (const p of players) items.push({ json: { __kind: 'player', ...p } });\nif (game)                items.push({ json: { __kind: 'game',   ...game } });\nfor (const s of stats)   items.push({ json: { __kind: 'stat',   ...s } });\nreturn items;"
+      },
+      "id": "fanout-rows",
+      "name": "Fan-out rows by kind",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1600, 0]
+    },
+
+    {
+      "parameters": {
+        "conditions": { "options": { "caseSensitive": true, "typeValidation": "loose" },
+          "conditions": [ { "id":"c1","leftValue":"={{$json.__kind}}","rightValue":"team","operator":{"type":"string","operation":"equals"} } ],
+          "combinator": "and" }
+      },
+      "id": "filter-team", "name": "is team?",
+      "type": "n8n-nodes-base.filter", "typeVersion": 2,
+      "position": [1840, -300]
+    },
+    {
+      "parameters": {
+        "operation": "upsert", "tableId": "teams", "filterType": "manual", "matchType": "anyFilter",
+        "filters": { "conditions": [
+          { "keyName":"sport","condition":"eq","keyValue":"={{$json.sport}}" },
+          { "keyName":"external_id","condition":"eq","keyValue":"={{$json.external_id}}" }
+        ] },
+        "fieldsUi": { "fieldValues": [
+          { "fieldId":"sport","fieldValue":"={{$json.sport}}" },
+          { "fieldId":"external_id","fieldValue":"={{$json.external_id}}" },
+          { "fieldId":"name","fieldValue":"={{$json.name}}" },
+          { "fieldId":"abbreviation","fieldValue":"={{$json.abbreviation}}" },
+          { "fieldId":"league","fieldValue":"={{$json.league}}" }
+        ] }
+      },
+      "id": "upsert-teams", "name": "Supabase · upsert teams",
+      "type": "n8n-nodes-base.supabase", "typeVersion": 1,
+      "position": [2080, -300],
+      "credentials": { "supabaseApi": { "id": "REPLACE_ME", "name": "Supabase account" } }
+    },
+
+    {
+      "parameters": {
+        "conditions": { "options": { "caseSensitive": true, "typeValidation": "loose" },
+          "conditions": [ { "id":"c1","leftValue":"={{$json.__kind}}","rightValue":"player","operator":{"type":"string","operation":"equals"} } ],
+          "combinator": "and" }
+      },
+      "id": "filter-player", "name": "is player?",
+      "type": "n8n-nodes-base.filter", "typeVersion": 2,
+      "position": [1840, -100]
+    },
+    {
+      "parameters": {
+        "operation": "upsert", "tableId": "players", "filterType": "manual", "matchType": "anyFilter",
+        "filters": { "conditions": [
+          { "keyName":"sport","condition":"eq","keyValue":"={{$json.sport}}" },
+          { "keyName":"external_id","condition":"eq","keyValue":"={{$json.external_id}}" }
+        ] },
+        "fieldsUi": { "fieldValues": [
+          { "fieldId":"sport","fieldValue":"={{$json.sport}}" },
+          { "fieldId":"external_id","fieldValue":"={{$json.external_id}}" },
+          { "fieldId":"full_name","fieldValue":"={{$json.full_name}}" },
+          { "fieldId":"position","fieldValue":"={{$json.position}}" },
+          { "fieldId":"primary_team_external","fieldValue":"={{$json.primary_team_external}}" }
+        ] }
+      },
+      "id": "upsert-players", "name": "Supabase · upsert players",
+      "type": "n8n-nodes-base.supabase", "typeVersion": 1,
+      "position": [2080, -100],
+      "credentials": { "supabaseApi": { "id": "REPLACE_ME", "name": "Supabase account" } }
+    },
+
+    {
+      "parameters": {
+        "conditions": { "options": { "caseSensitive": true, "typeValidation": "loose" },
+          "conditions": [ { "id":"c1","leftValue":"={{$json.__kind}}","rightValue":"game","operator":{"type":"string","operation":"equals"} } ],
+          "combinator": "and" }
+      },
+      "id": "filter-game", "name": "is game?",
+      "type": "n8n-nodes-base.filter", "typeVersion": 2,
+      "position": [1840, 100]
+    },
+    {
+      "parameters": {
+        "operation": "upsert", "tableId": "games", "filterType": "manual", "matchType": "anyFilter",
+        "filters": { "conditions": [
+          { "keyName":"sport","condition":"eq","keyValue":"={{$json.sport}}" },
+          { "keyName":"external_id","condition":"eq","keyValue":"={{$json.external_id}}" }
+        ] },
+        "fieldsUi": { "fieldValues": [
+          { "fieldId":"sport","fieldValue":"={{$json.sport}}" },
+          { "fieldId":"external_id","fieldValue":"={{$json.external_id}}" },
+          { "fieldId":"game_date","fieldValue":"={{$json.game_date}}" },
+          { "fieldId":"season","fieldValue":"={{$json.season}}" },
+          { "fieldId":"home_team_external","fieldValue":"={{$json.home_team_external}}" },
+          { "fieldId":"away_team_external","fieldValue":"={{$json.away_team_external}}" },
+          { "fieldId":"home_score","fieldValue":"={{$json.home_score}}" },
+          { "fieldId":"away_score","fieldValue":"={{$json.away_score}}" },
+          { "fieldId":"status","fieldValue":"={{$json.status}}" }
+        ] }
+      },
+      "id": "upsert-games", "name": "Supabase · upsert games",
+      "type": "n8n-nodes-base.supabase", "typeVersion": 1,
+      "position": [2080, 100],
+      "credentials": { "supabaseApi": { "id": "REPLACE_ME", "name": "Supabase account" } }
+    },
+
+    {
+      "parameters": {
+        "conditions": { "options": { "caseSensitive": true, "typeValidation": "loose" },
+          "conditions": [ { "id":"c1","leftValue":"={{$json.__kind}}","rightValue":"stat","operator":{"type":"string","operation":"equals"} } ],
+          "combinator": "and" }
+      },
+      "id": "filter-stat", "name": "is stat?",
+      "type": "n8n-nodes-base.filter", "typeVersion": 2,
+      "position": [1840, 300]
+    },
+    {
+      "parameters": {
+        "operation": "upsert", "tableId": "player_game_stats", "filterType": "manual", "matchType": "allFilters",
+        "filters": { "conditions": [
+          { "keyName":"sport","condition":"eq","keyValue":"={{$json.sport}}" },
+          { "keyName":"game_external_id","condition":"eq","keyValue":"={{$json.game_external_id}}" },
+          { "keyName":"player_external_id","condition":"eq","keyValue":"={{$json.player_external_id}}" }
+        ] },
+        "fieldsUi": { "fieldValues": [
+          { "fieldId":"sport","fieldValue":"={{$json.sport}}" },
+          { "fieldId":"game_external_id","fieldValue":"={{$json.game_external_id}}" },
+          { "fieldId":"player_external_id","fieldValue":"={{$json.player_external_id}}" },
+          { "fieldId":"team_external_id","fieldValue":"={{$json.team_external_id}}" },
+          { "fieldId":"minutes","fieldValue":"={{$json.minutes}}" },
+          { "fieldId":"stats","fieldValue":"={{JSON.stringify($json.stats)}}" }
+        ] }
+      },
+      "id": "upsert-pgs", "name": "Supabase · upsert player_game_stats",
+      "type": "n8n-nodes-base.supabase", "typeVersion": 1,
+      "position": [2080, 300],
+      "credentials": { "supabaseApi": { "id": "REPLACE_ME", "name": "Supabase account" } }
+    }
+  ],
+
+  "connections": {
+    "Nightly @ 04:00 ET": { "main": [[
+      { "node": "NBA · compute index URL", "type":"main","index":0 },
+      { "node": "NFL · compute scoreboard URL", "type":"main","index":0 },
+      { "node": "Soccer · compute index URL", "type":"main","index":0 }
+    ]] },
+
+    "NBA · compute index URL":  { "main": [[{ "node":"NBA · firecrawl index", "type":"main","index":0 }]] },
+    "NBA · firecrawl index":    { "main": [[{ "node":"NBA · unwrap html", "type":"main","index":0 }]] },
+    "NBA · unwrap html":        { "main": [[{ "node":"NBA · extract box links", "type":"main","index":0 }]] },
+    "NBA · extract box links":  { "main": [[{ "node":"NBA · fan-out games", "type":"main","index":0 }]] },
+    "NBA · fan-out games":      { "main": [[{ "node":"NBA · loop games", "type":"main","index":0 }]] },
+    "NBA · loop games":         { "main": [[{ "node":"NBA · firecrawl box", "type":"main","index":0 }]] },
+    "NBA · firecrawl box":      { "main": [[{ "node":"NBA · parse box score", "type":"main","index":0 }]] },
+    "NBA · parse box score":    { "main": [[{ "node":"NBA · wait 3s", "type":"main","index":0 }]] },
+    "NBA · wait 3s":            { "main": [[{ "node":"Fan-out rows by kind", "type":"main","index":0 }]] },
+
+    "NFL · compute scoreboard URL": { "main": [[{ "node":"NFL · ESPN scoreboard", "type":"main","index":0 }]] },
+    "NFL · ESPN scoreboard":        { "main": [[{ "node":"NFL · fan-out games", "type":"main","index":0 }]] },
+    "NFL · fan-out games":          { "main": [[{ "node":"NFL · loop games", "type":"main","index":0 }]] },
+    "NFL · loop games":             { "main": [[{ "node":"NFL · ESPN summary", "type":"main","index":0 }]] },
+    "NFL · ESPN summary":           { "main": [[{ "node":"NFL · parse summary", "type":"main","index":0 }]] },
+    "NFL · parse summary":          { "main": [[{ "node":"NFL · wait 1s", "type":"main","index":0 }]] },
+    "NFL · wait 1s":                { "main": [[{ "node":"Fan-out rows by kind", "type":"main","index":0 }]] },
+
+    "Soccer · compute index URL":  { "main": [[{ "node":"Soccer · firecrawl index", "type":"main","index":0 }]] },
+    "Soccer · firecrawl index":    { "main": [[{ "node":"Soccer · unwrap html", "type":"main","index":0 }]] },
+    "Soccer · unwrap html":        { "main": [[{ "node":"Soccer · extract match links", "type":"main","index":0 }]] },
+    "Soccer · extract match links":{ "main": [[{ "node":"Soccer · fan-out matches", "type":"main","index":0 }]] },
+    "Soccer · fan-out matches":    { "main": [[{ "node":"Soccer · loop matches", "type":"main","index":0 }]] },
+    "Soccer · loop matches":       { "main": [[{ "node":"Soccer · firecrawl match", "type":"main","index":0 }]] },
+    "Soccer · firecrawl match":    { "main": [[{ "node":"Soccer · parse match (TODO)", "type":"main","index":0 }]] },
+    "Soccer · parse match (TODO)": { "main": [[{ "node":"Soccer · wait 3s", "type":"main","index":0 }]] },
+    "Soccer · wait 3s":            { "main": [[{ "node":"Fan-out rows by kind", "type":"main","index":0 }]] },
+
+    "Fan-out rows by kind": { "main": [[
+      { "node":"is team?", "type":"main","index":0 },
+      { "node":"is player?","type":"main","index":0 },
+      { "node":"is game?","type":"main","index":0 },
+      { "node":"is stat?","type":"main","index":0 }
+    ]] },
+    "is team?":   { "main": [[{ "node":"Supabase · upsert teams",   "type":"main","index":0 }]] },
+    "is player?": { "main": [[{ "node":"Supabase · upsert players", "type":"main","index":0 }]] },
+    "is game?":   { "main": [[{ "node":"Supabase · upsert games",   "type":"main","index":0 }]] },
+    "is stat?":   { "main": [[{ "node":"Supabase · upsert player_game_stats", "type":"main","index":0 }]] }
+  },
+
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false }
+}
